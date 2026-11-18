@@ -21,7 +21,7 @@ function getCurrentTime() {
 }
 
 function BotAvatar() {
-  return <img src="/logo_bps.png" alt="Logo BPS" />;
+  return <img src="/chatbot-icon.png" alt="Logo Chatbot" />;
 }
 
 
@@ -266,6 +266,14 @@ export default function Page() {
 
   useEffect(() => {
     scrollToBottom();
+    // Setelah konten berubah (termasuk saat reset), perbarui status tombol
+    // "Pesan Terbaru" — konten yang mengecil tidak selalu memicu event scroll.
+    const t = setTimeout(() => {
+      if (!chatRef.current) return;
+      const { scrollTop, scrollHeight, clientHeight } = chatRef.current;
+      setShowScrollBottom(scrollHeight - scrollTop - clientHeight > 140);
+    }, 500);
+    return () => clearTimeout(t);
   }, [messages, loading]);
 
   useEffect(() => {
@@ -349,7 +357,7 @@ export default function Page() {
       <header className="site">
         <div className="header-left">
           <div className="header-logo-badge">
-            <img src="/logo_bps.png" alt="Logo BPS" className="header-logo-img" />
+            <img src="/chatbot-icon.png" alt="Logo Chatbot" className="header-logo-img" />
           </div>
           <div className="header-titles">
             <div className="header-badge-row">
