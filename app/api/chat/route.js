@@ -2,7 +2,7 @@
 // Sumber utama: situs BPS Kabupaten Tanjung Jabung Barat; jika data tidak ada,
 // otomatis dicari di situs BPS Provinsi Jambi.
 import {
-  bpsSearch,
+  createSearchSession,
   fetchTableData,
   buildTableAnswer,
   tableYearsAvailable,
@@ -14,6 +14,7 @@ export const maxDuration = 60;
 
 const STOPWORDS = new Set(
   `berapa berapakah berapa kah kah data angka jumlah nilai rate persen di pada pada tahun tahunan dari sampai hingga ke untuk dan atau yang itu ini kabupaten kab provinsi prov tanjung jabung barat tanjabbar tanjab tanjabbarg jambi jamby silakan tolong mohon saya
+  tren trend grafik kecenderungan perkembangan
   `
     .split(/\s+/)
     .filter(Boolean)
@@ -91,18 +92,57 @@ function extractKeywords(text, expand = true) {
   return words;
 }
 
+// Normalisasi ejaan yang sering berbeda antara pertanyaan dan judul BPS.
+function normText(s) {
+  return (s || "").toLowerCase().replace(/ratio/g, "rasio");
+}
+
 // Pilih hasil terbaik: tabel diprioritaskan, lalu tekanan media/publikasi,
 // dengan boost jika judul memuat kata kunci.
 function rankResults(results, keywords) {
+  const normKeywords = keywords.map(normText);
+  const typeBonus = { table: 60, press: 20, publication: 15, infographic: 5, other: 0 };
   return results
     .map((r) => {
-      const titleLower = r.title.toLowerCase();
-      let score = 100 - (100 >> 0) + (10 - (r.type === "table" ? 0 : r.type === "press" ? 1 : r.type === "publication" ? 2 : 3)) * 10;
-      for (const kw of keywords) if (titleLower.includes(kw)) score += 5;
-      return { r, score };
+      const titleLower = normText(r.title);
+      const matches = normKeywords.filter((kw) => kw && titleLower.includes(kw)).length;
+      const coverage = keywords.length ? matches / keywords.length : 0;
+      // Kata kunci pertama biasanya inti pertanyaan ("gini", "ipm").
+      const firstHit = normKeywords[0] && titleLower.includes(normKeywords[0]) ? 10 : 0;
+      const score =
+        (typeBonus[r.type] ?? 0) + matches * 10 + coverage * 20 + firstHit + (r.type === "table" ? 10 : 0);
+      return { r, score, matches };
     })
     .sort((a, b) => b.score - a.score)
-    .map((x) => x.r);
+    .map((x) => ({ ...x.r, matches: x.matches }));
+}
+
+// Mesin pencari BPS kadang hanya menemukan hasil untuk kueri pendek
+// (mis. "laju pertumbuhan" berhasil, "laju pertumbuhan ekonomi pdrb" kosong).
+// Susun kueri bertahap: frasa penuh → pasangan kata → kata tunggal.
+function buildSearchQueries(keywords) {
+  const kw = keywords.map((k) => k.trim()).filter(Boolean);
+  const out = [];
+  const seen = new Set();
+  const add = (q) => {
+    const n = String(q).trim().replace(/\s+/g, " ");
+    if (n && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  };
+  if (!kw.length) return out;
+  add(kw.join(" "));
+  add(kw.join(" ").replace(/-/g, " "));
+  for (let i = 0; i < kw.length - 1; i++) add(`${kw[i]} ${kw[i + 1]}`);
+  // Kata tunggal diurut terpanjang dulu — paling khas, paling kecil risikonya.
+  for (const k of [...kw].sort((a, b) => b.length - a.length)) add(k);
+  return out.slice(0, 10);
+}
+
+function matchCount(title, keywords) {
+  const t = normText(title);
+  return keywords.filter((k) => k && t.includes(normText(k))).length;
 }
 
 function answerNonTable(r) {
@@ -144,32 +184,15 @@ export async function POST(req) {
   const keywords = extractKeywords(message);
   const isTrend = TREND_WORDS.test(message);
 
-  const altKeywords = extractKeywords(message, false).join(" ");
-
   // Urutan sumber: kabupaten dulu, provinsi Jambi sebagai cadangan.
   // Jika pertanyaan eksplisit menyebut provinsi Jambi, provinsi diutamakan.
   const SITE_ORDER = regions.has("provinsi jambi")
     ? ["provinsi", "kabupaten"]
     : ["kabupaten", "provinsi"];
 
-  // Varian kueri: mesin pencari BPS sensitif tanda hubung — "rata-rata lama
-  // sekolah" menghasilkan 0 hasil, "rata rata lama sekolah" menemukan tabelnya.
-  const variants = [];
-  {
-    const seen = new Set();
-    for (const v of [
-      keywords.join(" "),
-      keywords.join(" ").replace(/-/g, " "),
-      altKeywords,
-      altKeywords.replace(/-/g, " "),
-    ]) {
-      const key = v.trim().replace(/\s+/g, " ");
-      if (key && !seen.has(key)) {
-        seen.add(key);
-        variants.push(key);
-      }
-    }
-  }
+  // Varian kueri disusun bertahap oleh buildSearchQueries (frasa → pasangan
+  // kata → kata tunggal), karena mesin pencari BPS sering kosong untuk frasa
+  // panjang tetapi menemukan hasil untuk potongan yang lebih pendek.
 
   // Coba tiap sumber berurutan: kabupaten dulu, lalu provinsi Jambi.
   // Pindah sumber bila: pencarian kosong, hasil terbaik tidak relevan,
@@ -177,22 +200,40 @@ export async function POST(req) {
   let response = null;
   for (const siteKey of SITE_ORDER) {
     let results = [];
+    let best = null;
+    let ranked = [];
     try {
-      for (const v of variants) {
-        results = await bpsSearch(v, siteKey);
-        if (results.length) break;
+      const session = await createSearchSession(siteKey);
+      const queries = buildSearchQueries(keywords);
+      for (let qi = 0; qi < queries.length; qi++) {
+        const found = await session.search(queries[qi]);
+        if (found.length) {
+          const seen = new Set(results.map((r) => r.url));
+          for (const r of found) {
+            if (!seen.has(r.url)) {
+              seen.add(r.url);
+              results.push(r);
+            }
+          }
+          ranked = rankResults(results, keywords);
+          // Tabel dengan dua kata kunci cocok dianggap cukup kuat.
+          const tableHit = ranked.find((x) => x.type === "table" && matchCount(x.title, keywords) > 0);
+          if (tableHit) {
+            best = tableHit;
+            if (matchCount(tableHit.title, keywords) >= 2 || keywords.length <= 1) break;
+          }
+        }
+        // Sudah ada kandidat tabel tapi tak kunjung kuat — jangan terus menembak.
+        if (best && qi >= 5) break;
       }
+      if (!best && results.length) best = rankResults(results, keywords)[0] || null;
     } catch {
       continue;
     }
-    if (!results.length) continue;
-
-    const ranked = rankResults(results, keywords);
-    const best = ranked[0];
+    if (!best) continue;
 
     if (best.type !== "table") {
-      const titleLower = best.title.toLowerCase();
-      const relevant = keywords.some((k) => titleLower.includes(k));
+      const relevant = matchCount(best.title, keywords) > 0;
       if (!relevant) continue; // tidak relevan → coba sumber berikutnya
       const r = answerNonTable(best);
       if (siteKey === "provinsi" && !regions.has("provinsi jambi")) {
@@ -201,6 +242,8 @@ export async function POST(req) {
       response = r;
       break;
     }
+    // Tabel tanpa satu pun kata kunci di judulnya hampir pasti salah tabel.
+    if (matchCount(best.title, keywords) === 0) continue;
 
     // Tahun yang diminta: jika pertanyaan tren tanpa menyebut tahun, ambil 6 tahun terakhir.
     let wantYears = years;
